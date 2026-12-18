@@ -1,0 +1,101 @@
+#модели данных
+#GitHub даёт огромный JSON, а мы оставляем только нужные поля
+from dataclasses import dataclass, field
+from datetime import datetime
+
+
+def parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@dataclass
+class FileChange:
+    filename: str
+    status: str               # added / modified / removed / renamed
+    additions: int
+    deletions: int
+    patch: str | None = None  # сам diff
+
+@dataclass
+class Commit:
+    sha: str
+    author: str
+    date: datetime
+    message: str
+    url: str
+    additions: int = 0
+    deletions: int = 0
+    files: list[FileChange] = field(default_factory=list)
+
+    @property
+    def title(self) -> str:
+        #первая строка сообщения коммита
+        return self.message.splitlines()[0] if self.message else ""
+
+    @property
+    def short_sha(self) -> str:
+        return self.sha[:7]
+
+
+@dataclass
+class Issue:
+    number: int
+    title: str
+    author: str
+    state: str                #open / closed
+    created_at: datetime
+    closed_at: datetime | None
+    url: str
+    labels: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PullRequest:
+    number: int
+    title: str
+    author: str
+    state: str
+    created_at: datetime
+    merged_at: datetime | None
+    closed_at: datetime | None
+    url: str
+
+
+@dataclass
+class RepoActivity:
+    #всё что случилось в репозитории за период от since до until
+    repo: str
+    since: datetime
+    until: datetime
+    commits: list[Commit]
+    issues: list[Issue]
+    pulls: list[PullRequest]
+
+    @property
+    def authors(self) -> dict[str, int]:
+        #кто сколько коммитов сделал, самые активные сверху
+        counts: dict[str, int] = {}
+        for c in self.commits:
+            counts[c.author] = counts.get(c.author, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    def _in_period(self, dt: datetime | None) -> bool:
+        return dt is not None and self.since <= dt <= self.until
+
+    @property
+    def issues_opened(self) -> list[Issue]:
+        return [i for i in self.issues if self._in_period(i.created_at)]
+
+    @property
+    def issues_closed(self) -> list[Issue]:
+        return [i for i in self.issues if self._in_period(i.closed_at)]
+
+    @property
+    def prs_opened(self) -> list[PullRequest]:
+        return [p for p in self.pulls if self._in_period(p.created_at)]
+
+    @property
+    def prs_merged(self) -> list[PullRequest]:
+        return [p for p in self.pulls if self._in_period(p.merged_at)]

@@ -61,5 +61,5 @@ class ReportScheduler:
                     await self.bot.send_photo(chat_id, BufferedInputFile(png, name))
             except GitHubError as e:
                 await self.bot.send_message(chat_id, f"Не удалось собрать отчёт по {repo}: {e}", parse_mode=None)
-            except Exception:  #из-за одного чата планировщик не падает
+            except Exception:  #из-за 1 чата планировщик не падает
                 log.exception("Ошибка автоотчёта для чата %s", chat_id)

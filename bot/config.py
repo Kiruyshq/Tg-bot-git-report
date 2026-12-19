@@ -16,7 +16,7 @@ class Config:
     llm_base_url: str | None
     llm_model: str
     timezone: str
-    slow_after: int  #через сколько секунд сказать, что отчёт собирается долго
+    slow_after: int  #через сколько секунд отчёт считается долгим
 
 
 def load_config() -> Config:

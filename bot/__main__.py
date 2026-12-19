@@ -33,8 +33,9 @@ async def main() -> None:
     await bot.set_my_commands([
         BotCommand(command="report", description="Отчёт за неделю"),
         BotCommand(command="report_all", description="Сводный отчёт по всем репо"),
-        BotCommand(command="forecast", description="Прогноз по issues и burndown"),
+        BotCommand(command="forecast", description="Прогноз, темп и план развития"),
         BotCommand(command="changelog", description="CHANGELOG за период"),
+        BotCommand(command="branches", description="Ветки и отчёт по ветке"),
         BotCommand(command="note", description="Записать заметку"),
         BotCommand(command="notes", description="Последние заметки"),
         BotCommand(command="add_repo", description="Добавить репозиторий"),

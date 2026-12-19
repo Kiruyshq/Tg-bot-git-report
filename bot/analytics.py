@@ -1,8 +1,8 @@
-#прогноз по issues: сколько задач открыто и как быстро команда их закрывает
+#прогноз по issues: сколько задач открыто, как быстро их закрывают и как быстро появляются новые
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
-from bot.forecast import Forecast, monte_carlo, weekly_counts
+from bot.forecast import BacklogForecast, simulate_backlog, weekly_counts
 from bot.github_client import GitHubClient
 
 HISTORY_WEEKS = 12  #по скольким прошлым неделям считаем скорость
@@ -11,7 +11,7 @@ HISTORY_WEEKS = 12  #по скольким прошлым неделям счи�
 @dataclass
 class ForecastResult:
     open_issues: int
-    forecast: Forecast | None
+    forecast: BacklogForecast | None
     history: list[tuple[date, int]]  #для burndown: дата и сколько issues было открыто
     weeks_of_history: int
 
@@ -27,9 +27,10 @@ async def build_forecast(gh: GitHubClient, repo: str) -> ForecastResult:
     open_now = len(await gh.get_issues(repo, state="open"))
     recent = await gh.get_issues(repo, since)  #всё что открыли или закрыли за период
 
-    #скорость: сколько issues закрывали каждую неделю
+    #сколько issues закрывали и открывали по неделям
     closed_dates = [i.closed_at.date() for i in recent if i.closed_at]
     throughput = weekly_counts(closed_dates, start, today)
+    opened = weekly_counts([i.created_at.date() for i in recent], start, today)
 
     #история для графика: сколько было открыто в конце каждой недели
     #считаем назад от сегодня: открытые сейчас, минус созданные позже, плюс закрытые позже
@@ -40,5 +41,5 @@ async def build_forecast(gh: GitHubClient, repo: str) -> ForecastResult:
         closed_after = sum(1 for d in closed_dates if d > point)
         history.append((point, max(0, open_now - created_after + closed_after)))
 
-    forecast = monte_carlo(open_now, throughput, today)
+    forecast = simulate_backlog(open_now, opened, throughput, today)
     return ForecastResult(open_now, forecast, history, len(throughput))

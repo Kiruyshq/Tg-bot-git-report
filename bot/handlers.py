@@ -2,6 +2,7 @@
 import asyncio
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from html import escape
 
 from aiogram import F, Router
@@ -13,39 +14,65 @@ from bot.analytics import build_forecast
 from bot.charts import burndown_chart
 from bot.db import Storage
 from bot.formatting import format_forecast
+from bot.future import build_future_report
 from bot.github_client import GitHubClient, GitHubError, collect_activity
 from bot.keyboards import ALL, rid
 from bot.llm import LLM
-from bot.report import Report, build_full_report, build_summary_report, make_changelog, split_message
+from bot.report import (Report, build_branch_report, build_full_report, build_summary_report, make_changelog,
+                        split_message)
 from bot.scheduler import DAY_NAMES, DAYS, ReportScheduler
 
-#понимаем owner/repo и любую ссылку на гит (даже с хвостом типа /releases/tag/v1.0)
+#owner/repo или любая ссылка на гит (даже с хвостом)
 REPO_RE = re.compile(
     r"^(?:(?:https?://)?(?:www\.)?github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$"
 )
+#ссылка на ветку: …/tree/ветка
+TREE_RE = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/tree/([^?#]+?)/?(?:[?#].*)?$")
 DEFAULT_DAYS = 7
+BRANCH_DAYS = 30  #ветки живут дольше
+RECENT_BRANCHES = 8
 
 SLOW_TEXT = ("⏳ Бот работает долго — возможно, что-то не так с репозиторием или он большой.\n\n"
              "Можно сразу получить шаблонный отчёт без LLM или подождать ещё.")
 
 HELP = (
-    "<b>Tg-bot git report</b> — следит за прогрессом GitHub-проектов.\n\n"
-    "<b>Репозитории</b>\n"
-    "/add_repo owner/repo — начать отслеживать (можно просто ссылку)\n"
-    "/repos — список отслеживаемых\n"
-    "/remove_repo owner/repo — перестать отслеживать\n\n"
-    "<b>Отчёты</b>\n"
-    "/report [repo] [дней] — отчёт за период (по умолчанию 7 дней), LLM читает код\n"
-    "/report_all или /report all — сводный отчёт по всем репозиториям чата\n"
-    "/forecast [repo] — когда закроем открытые issues, burndown\n"
-    "/changelog [repo] [дней] — CHANGELOG.md (по умолчанию 30 дней)\n\n"
-    "<b>Заметки</b> — работа, которой нет в git\n"
-    "/note текст — записать\n"
+    "<b>Tg-bot git report</b> — следит за прогрессом проектов на GitHub\n"
+    "<i>В [квадратных скобках] — необязательное, скобки писать не нужно</i>\n\n"
+
+    "<b>📁 Репозитории</b>\n"
+    "/add_repo — добавить: <code>/add_repo owner/repo</code> или ссылка\n"
+    "    пример: <code>/add_repo aiogram/aiogram</code>\n"
+    "/repos — список\n"
+    "/remove_repo — убрать: <code>/remove_repo owner/repo</code>\n\n"
+
+    "<b>📊 Отчёты</b>\n"
+    "/report — отчёт за 7 дней, LLM читает код\n"
+    "    формат: <code>/report [repo] [дней]</code>\n"
+    "    пример: <code>/report 14</code> или <code>/report aiogram/aiogram 30</code>\n"
+    "/report_all — сводка по всем репо (то же что <code>/report all</code>)\n"
+    "/forecast — тает бэклог issues или растёт и когда закроем\n"
+    "    под ответом кнопка 🔭 — предсказание темпа, планов и рисков (по всем активным веткам)\n"
+    "    пример: <code>/forecast aiogram/aiogram</code>\n"
+    "/changelog — файл <code>CHANGELOG.md</code>, по умолчанию за 30 дней\n"
+    "    пример: <code>/changelog 7</code>\n\n"
+
+    "<b>🌿 Ветки</b>\n"
+    "/branches — последние рабочие ветки кнопками (и кнопка «все ветки»), нажми — придёт отчёт\n"
+    "/branch — отчёт по ветке, по умолчанию за 30 дней\n"
+    "    формат: <code>/branch [repo] ветка [дней]</code>\n"
+    "    пример: <code>/branch feature/sound</code> или <code>/branch feature/sound 14</code>\n\n"
+
+    "<b>📝 Заметки</b> — работа, которой нет в git (созвоны, статьи)\n"
+    "/note — записать: <code>/note созвон по архитектуре</code>\n"
     "/notes — последние заметки\n\n"
-    "<b>Автоотчёт</b>\n"
-    "/subscribe [день] [час] — отчёт каждую неделю (по умолчанию вс 20)\n"
+
+    "<b>🔔 Автоотчёт</b>\n"
+    "/subscribe — отчёт каждую неделю, по умолчанию вс в 20:00\n"
+    "    формат: <code>/subscribe [день] [час]</code>, дни: пн вт ср чт пт сб вс\n"
+    "    пример: <code>/subscribe пт 18</code>\n"
     "/unsubscribe — отключить\n\n"
-    "Если репозиториев несколько, бот предложит выбрать кнопками."
+
+    "Если репозиторий в чате один, его можно не писать. Если несколько — бот предложит выбрать кнопками"
 )
 
 
@@ -71,9 +98,9 @@ def parse_args(args: str | None) -> tuple[str | None, int | None]:
 
 @dataclass
 class Pending:
-    #отчёт, который сейчас собирается (нужен для кнопок «шаблонный отчёт» / «отменить»)
+    #отчёт, который собирается (для кнопок «шаблон» / «отменить»)
     task: asyncio.Task
-    progress: dict        #сюда build_full_report кладёт шаблонный текст, как только есть данные
+    progress: dict
     wait_msg: Message
     target: Message
     kb: object
@@ -81,7 +108,7 @@ class Pending:
 
 async def deliver(target: Message, report: Report, kb=None) -> None:
     #текст от LLM шлём без HTML, чтобы случайный < не сломал сообщение
-    #кнопки цепляем к самому последнему сообщению (к картинке, если она есть)
+    #кнопки — к последнему сообщению
     chunks = split_message(report.text)
     for i, chunk in enumerate(chunks):
         last = i == len(chunks) - 1 and not report.charts
@@ -96,17 +123,16 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
     #собираем роутер с командами
     #storage, github и llm приходят параметрами
     router = Router()
-    pending: dict[int, Pending] = {}   #chat_id → отчёт, который собирается
-    known: dict[str, str] = {}         #rid → owner/repo (для репо, которых нет в списке чата)
+    pending: dict[int, Pending] = {}
+    known: dict[str, str] = {}         #rid → owner/repo для репо не из списка чата
 
     def find_repo(chat_id: int, key: str) -> str | None:
-        #по короткому id из кнопки находим owner/repo
         repos = {rid(r): r for r in storage.list_repos(chat_id)}
         return repos.get(key) or known.get(key)
 
     async def pick_repo(message: Message, command: CommandObject, cmd: str) -> tuple[str | None, int | None]:
         #общий разбор аргументов, None иначе
-        #если репо не указан, а их несколько — показываем кнопки выбора
+        #репо не указан, а их несколько — кнопки выбора
         repo, days = parse_args(command.args)
         if repo:
             known[rid(repo)] = repo
@@ -117,37 +143,49 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
             return None, None
         if len(repos) == 1:
             return repos[0], days
-        default = days or (30 if cmd == "c" else DEFAULT_DAYS)
+        default = days or (30 if cmd in ("c", "bl") else DEFAULT_DAYS)
         await message.answer("Какой репозиторий?", reply_markup=keyboards.pick_repo(repos, cmd, default))
         return None, None
 
-    #сами действия: их зовут и команды, и кнопки
+    #действия (их зовут и команды, и кнопки)
 
-    async def run_report(target: Message, chat_id: int, repo: str, days: int) -> None:
-        old = pending.get(chat_id)
-        if old and not old.task.done():
-            await target.answer("⏳ Предыдущий отчёт ещё собирается, подожди или нажми «Отменить»")
-            return
+    async def find_branch(repo: str, key: str) -> str | None:
+        return next((b for b in await github.get_branches(repo) if rid(b) == key), None)
+
+    async def run_report(target: Message, chat_id: int, repo: str, days: int, branch: str | None = None) -> None:
         repos = storage.list_repos(chat_id)
         if repo == ALL and not repos:
             await target.answer("Сначала добавь репозиторий: <code>/add_repo owner/repo</code>")
             return
 
         async def make(progress: dict) -> Report:
+            if branch:
+                return await build_branch_report(github, llm, storage, repo, branch, days, chat_id, progress)
             if repo == ALL:
                 return await build_summary_report(github, llm, storage, repos, days, chat_id, progress)
             return await build_full_report(github, llm, storage, repo, days, chat_id, progress)
 
-        wait_text = (f"⏳ Собираю сводный отчёт по {len(repos)} репозиториям…" if repo == ALL
-                     else "⏳ Собираю данные и читаю код… Это займёт до минуты.")
-        kb = keyboards.after_report(repo, days, several=len(repos) > 1)
+        if branch:
+            wait_text = f"⏳ Читаю ветку {escape(branch)}…"
+            kb = keyboards.after_branch(repo, days)
+        else:
+            wait_text = (f"⏳ Собираю сводный отчёт по {len(repos)} репозиториям…" if repo == ALL
+                         else "⏳ Собираю данные и читаю код… Это займёт до минуты.")
+            kb = keyboards.after_report(repo, days, several=len(repos) > 1)
 
+        await run_job(target, chat_id, make, wait_text, kb)
+
+    async def run_job(target: Message, chat_id: int, make, wait_text: str, kb) -> None:
+        #ждём отчёт, если долго — сообщение и кнопки
+        old = pending.get(chat_id)
+        if old and not old.task.done():
+            await target.answer("⏳ Предыдущий отчёт ещё собирается, подожди или нажми «Отменить»")
+            return
         wait = await target.answer(wait_text)
         progress: dict = {}
         task = asyncio.create_task(make(progress))
         p = pending[chat_id] = Pending(task, progress, wait, target, kb)
 
-        #ждём slow_after секунд, если не успели — пишем что долго и даём кнопки
         done, _ = await asyncio.wait({task}, timeout=slow_after)
         if not done:
             try:
@@ -157,7 +195,7 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
         try:
             report = await task
         except asyncio.CancelledError:
-            return  #нажали «шаблонный» или «отменить», дальше разбирается кнопка
+            return  #нажали «шаблон» или «отменить»
         except GitHubError as e:
             await wait.edit_text(f"❌ {escape(str(e))}")
             return
@@ -167,6 +205,32 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
         await wait.delete()
         await deliver(target, report, kb)
 
+    async def run_branches(target: Message, repo: str, days: int, show_all: bool = False) -> None:
+        #сначала рабочие ветки без основной, все — по кнопке
+        wait = await target.answer("⏳ Смотрю ветки…")
+        try:
+            default = (await github.get_repo(repo)).get("default_branch") or "main"
+            names = await github.get_branches(repo)
+            heads = [] if show_all else await github.get_branch_heads(repo)
+        except GitHubError as e:
+            await wait.edit_text(f"❌ {escape(str(e))}")
+            return
+        known[rid(repo)] = repo
+        if show_all:
+            more = f"\nПоказаны первые 30 из {len(names)}" if len(names) > 30 else ""
+            await wait.edit_text(f"📋 <b>Все ветки {escape(repo)}</b> ({len(names)}), ⭐ — основная\n"
+                                 f"Нажми на ветку — пришлю отчёт за {days} дн.{more}",
+                                 reply_markup=keyboards.branches(repo, names, default, days))
+            return
+        recent = [(b, d) for b, d in heads if b != default][:RECENT_BRANCHES]
+        if not recent:
+            text = f"🌿 В {escape(repo)} кроме <b>{escape(default)}</b> веток нет"
+        else:
+            text = (f"🌿 <b>Последние рабочие ветки {escape(repo)}</b>\n"
+                    f"Кроме {escape(default)}, свежие сверху. Нажми на ветку — пришлю отчёт за {days} дн.")
+        await wait.edit_text(text, reply_markup=keyboards.recent_branches(
+            repo, recent, len(names), days, datetime.now(timezone.utc)))
+
     async def run_forecast(target: Message, repo: str) -> None:
         wait = await target.answer("⏳ Считаю скорость команды и симулирую будущее…")
         try:
@@ -174,10 +238,19 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
         except GitHubError as e:
             await wait.edit_text(f"❌ {escape(str(e))}")
             return
-        await wait.edit_text(format_forecast(fr, repo))
-        if fr.forecast and fr.forecast.remaining > 0:
+        known[rid(repo)] = repo
+        kb = keyboards.after_forecast(repo)
+        has_chart = fr.forecast is not None and fr.forecast.remaining > 0
+        await wait.edit_text(format_forecast(fr, repo), reply_markup=None if has_chart else kb)
+        if has_chart:
             png = burndown_chart(fr.history, fr.forecast, repo)
-            await target.answer_photo(BufferedInputFile(png, "burndown.png"))
+            await target.answer_photo(BufferedInputFile(png, "backlog.png"), reply_markup=kb)
+
+    async def run_future(target: Message, chat_id: int, repo: str) -> None:
+        async def make(progress: dict) -> Report:
+            return await build_future_report(github, llm, repo, progress)
+        await run_job(target, chat_id, make, "⏳ Предсказываю темп, планы и риски по всем активным веткам… Это займёт до минуты.",
+                      keyboards.after_future(repo))
 
     async def run_changelog(target: Message, repo: str, days: int) -> None:
         wait = await target.answer("⏳ Составляю changelog…")
@@ -239,7 +312,7 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
 
     @router.message(Command("report_all"))
     async def cmd_report_all(message: Message, command: CommandObject):
-        #то же что /report all, но одной командой (в меню тг нельзя команду с пробелом)
+        #в меню тг нельзя команду с пробелом
         _, days = parse_args(command.args)
         await run_report(message, message.chat.id, ALL, days or DEFAULT_DAYS)
 
@@ -255,7 +328,97 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
         if repo and repo != ALL:
             await run_changelog(message, repo, days or 30)
 
-    #кнопки под отчётом и выбор репо: r — отчёт, f — прогноз, c — changelog
+    #ветки
+    @router.message(Command("branches"))
+    async def cmd_branches(message: Message, command: CommandObject):
+        repo, days = await pick_repo(message, command, "bl")
+        if repo and repo != ALL:
+            await run_branches(message, repo, days or BRANCH_DAYS)
+
+    @router.message(Command("branch"))
+    async def cmd_branch(message: Message, command: CommandObject):
+        tokens = (command.args or "").split()
+        days = next((int(t) for t in tokens if t.isdigit()), BRANCH_DAYS)
+        words = [t for t in tokens if not t.isdigit()]
+        repos = storage.list_repos(message.chat.id)
+        if not words:
+            await message.answer("Формат: <code>/branch имя_ветки [дней]</code>\nСписок веток: /branches")
+            return
+        if m := TREE_RE.search(words[0]):
+            repo, branch = f"{m.group(1)}/{m.group(2)}", m.group(3)
+        elif len(words) >= 2:
+            repo, branch = parse_repo(words[0]), words[1]
+            if not repo:
+                await message.answer("Формат: <code>/branch owner/repo имя_ветки [дней]</code>")
+                return
+        elif parse_repo(words[0]) in repos:
+            #написали репо вместо ветки — покажем ветки
+            await run_branches(message, parse_repo(words[0]), days)
+            return
+        else:
+            branch = words[0]
+            if not repos:
+                await message.answer("Сначала добавь репозиторий: <code>/add_repo owner/repo</code>")
+                return
+            if len(repos) > 1:
+                await message.answer(f"В каком репозитории ветка <b>{escape(branch)}</b>?",
+                                     reply_markup=keyboards.pick_repo_for_branch(repos, branch, days))
+                known.update({rid(branch): branch})
+                return
+            repo = repos[0]
+        known[rid(repo)] = repo
+        await run_report(message, message.chat.id, repo, days, branch=branch)
+
+    @router.callback_query(F.data.startswith("bl:"))
+    async def on_branch_list(cb: CallbackQuery):
+        _, key, days = cb.data.split(":")
+        repo = find_repo(cb.message.chat.id, key)
+        if not repo:
+            await cb.answer("Репозиторий уже удалён из списка, посмотри /repos", show_alert=True)
+            return
+        await cb.answer()
+        await run_branches(cb.message, repo, int(days))
+
+    @router.callback_query(F.data.startswith("ba:"))
+    async def on_all_branches(cb: CallbackQuery):
+        _, key, days = cb.data.split(":")
+        repo = find_repo(cb.message.chat.id, key)
+        if not repo:
+            await cb.answer("Репозиторий уже удалён из списка, посмотри /repos", show_alert=True)
+            return
+        await cb.answer()
+        await run_branches(cb.message, repo, int(days), show_all=True)
+
+    @router.callback_query(F.data.startswith("b:"))
+    async def on_branch(cb: CallbackQuery):
+        _, repo_key, branch_key, days = cb.data.split(":")
+        chat_id = cb.message.chat.id
+        repo = find_repo(chat_id, repo_key)
+        if not repo:
+            await cb.answer("Репозиторий уже удалён из списка, посмотри /repos", show_alert=True)
+            return
+        try:
+            branch = await find_branch(repo, branch_key) or known.get(branch_key)
+        except GitHubError as e:
+            await cb.answer(str(e)[:190], show_alert=True)
+            return
+        if not branch:
+            await cb.answer("Такой ветки уже нет, обнови список: /branches", show_alert=True)
+            return
+        await cb.answer()
+        await run_report(cb.message, chat_id, repo, int(days), branch=branch)
+
+    @router.callback_query(F.data.startswith("fu:"))
+    async def on_future(cb: CallbackQuery):
+        _, key, _ = cb.data.split(":")
+        repo = find_repo(cb.message.chat.id, key)
+        if not repo:
+            await cb.answer("Репозиторий уже удалён из списка, посмотри /repos", show_alert=True)
+            return
+        await cb.answer()
+        await run_future(cb.message, cb.message.chat.id, repo)
+
+    #кнопки: r — отчёт, f — прогноз, c — changelog
     @router.callback_query(F.data.regexp(r"^[rfc]:"))
     async def on_action(cb: CallbackQuery):
         cmd, key, days = cb.data.split(":")
@@ -272,7 +435,7 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
         else:
             await run_changelog(cb.message, repo, int(days))
 
-    #кнопки, если отчёт собирается долго
+    #кнопки долгого отчёта
     @router.callback_query(F.data.startswith("s:"))
     async def on_slow(cb: CallbackQuery):
         chat_id = cb.message.chat.id
@@ -290,7 +453,6 @@ def setup(storage: Storage, github: GitHubClient, llm: LLM, scheduler: ReportSch
             await cb.answer("Отменил")
             await p.wait_msg.edit_text("✖ Отчёт отменён")
         elif "text" not in p.progress:
-            #данных из гита ещё нет — шаблон собрать не из чего
             await cb.answer("Данные из GitHub ещё собираются, шаблон пока не из чего собрать. "
                             "Попробуй через минуту или подожди", show_alert=True)
         else:

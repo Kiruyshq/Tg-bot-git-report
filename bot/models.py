@@ -28,11 +28,11 @@ class Commit:
     additions: int = 0
     deletions: int = 0
     files: list[FileChange] = field(default_factory=list)
-    branch: str | None = None  #в какой ветке нашли (None = основная)
+    branch: str | None = None  #None = основная
 
     @property
     def title(self) -> str:
-        #первая строка сообщения коммита
+        #1 строка сообщения коммита
         return self.message.splitlines()[0] if self.message else ""
 
     @property
@@ -62,6 +62,7 @@ class PullRequest:
     merged_at: datetime | None
     closed_at: datetime | None
     url: str
+    head: str | None = None  #из какой ветки PR
 
 
 @dataclass
@@ -74,8 +75,8 @@ class RepoActivity:
     issues: list[Issue]
     pulls: list[PullRequest]
     default_branch: str = "main"
-    unmerged: list[Commit] = field(default_factory=list)       #коммиты из других веток, которых нет в основной
-    recent_commits: list[Commit] = field(default_factory=list)  #коммиты за 4 недели (для пульса участников)
+    unmerged: list[Commit] = field(default_factory=list)
+    recent_commits: list[Commit] = field(default_factory=list)  #за 4 недели (для пульса)
 
     @property
     def authors(self) -> dict[str, int]:
@@ -106,8 +107,40 @@ class RepoActivity:
 
     @property
     def unmerged_by_branch(self) -> dict[str, int]:
-        #сколько несмерженных коммитов в каждой ветке
         counts: dict[str, int] = {}
         for c in self.unmerged:
             counts[c.branch] = counts.get(c.branch, 0) + 1
         return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+@dataclass
+class BranchActivity:
+    #1 ветка и чем она отличается от основной
+    repo: str
+    branch: str
+    default_branch: str
+    since: datetime
+    until: datetime
+    commits: list[Commit]        #свои коммиты за период
+    ahead: list[Commit]          #нет в основной (за всё время)
+    ahead_by: int
+    behind_by: int               #чем больше, тем вероятнее конфликты
+    files: list[FileChange]
+    pr: PullRequest | None = None
+
+    @property
+    def is_default(self) -> bool:
+        return self.branch == self.default_branch
+
+    @property
+    def authors(self) -> dict[str, int]:
+        #по коммитам, которых нет в основной
+        counts: dict[str, int] = {}
+        for c in self.ahead or self.commits:
+            counts[c.author] = counts.get(c.author, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    @property
+    def last_commit(self) -> datetime | None:
+        dates = [c.date for c in self.ahead + self.commits]
+        return max(dates) if dates else None

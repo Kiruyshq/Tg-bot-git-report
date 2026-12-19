@@ -1,4 +1,4 @@
-#фейковый тг: бот думает, что шлёт сообщения, а мы просто записываем, что он отправил
+#фейковый Telegram для проверки работоспособности бота
 from datetime import datetime
 
 from aiogram import Bot
@@ -13,7 +13,7 @@ USER = User(id=1, is_bot=False, first_name="Айдар")
 class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
-        self.sent: list = []   #всё что бот «отправил»
+        self.sent: list = []
         self._next_id = 100
 
     async def make_request(self, bot, method, timeout=None):

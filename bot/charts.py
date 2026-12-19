@@ -1,6 +1,7 @@
 #графики: matplotlib рисует PNG, бот отправляет картинку в чат
 import io
 from collections import Counter
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
 import matplotlib
@@ -32,13 +33,16 @@ def _style(ax, title: str, ylabel: str) -> None:
     ax.grid(axis="y", alpha=0.3)
 
 
-def activity_chart(commits: list[Commit], since: datetime, until: datetime, repo: str) -> bytes:
+def activity_chart(commits: list[Commit], since: datetime, until: datetime, repo: str,
+                   key: Callable[[Commit], str] | None = None) -> bytes:
     #коммиты по дням, столбики по авторам (топ-5)
+    #key меняет группировку, например по репозиториям для сводного отчёта
+    key = key or (lambda c: c.author)
     days = [since.date() + timedelta(days=i) for i in range((until.date() - since.date()).days + 1)]
-    top = [a for a, _ in Counter(c.author for c in commits).most_common(5)]
+    top = [a for a, _ in Counter(key(c) for c in commits).most_common(5)]
     per_author = {a: Counter() for a in top + ["другие"]}
     for c in commits:
-        per_author[c.author if c.author in top else "другие"][c.date.date()] += 1
+        per_author[key(c) if key(c) in top else "другие"][c.date.date()] += 1
 
     fig, ax = plt.subplots(figsize=(9, 4))
     bottom = [0] * len(days)

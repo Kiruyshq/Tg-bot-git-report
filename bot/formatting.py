@@ -1,4 +1,5 @@
 #текст ответа для /forecast
+import re
 from html import escape
 
 from bot.analytics import ForecastResult
@@ -24,3 +25,8 @@ def format_forecast(fr: ForecastResult, repo: str) -> str:
         d = f.percentile_date(q)
         lines.append(f"• {label}: {'больше 2 лет' if d is None else f'{d:%d.%m.%Y}'}")
     return "\n".join(lines)
+
+
+def strip_html(text: str) -> str:
+    #убираем <b> и прочие теги, чтобы печатать в консоль (демо)
+    return re.sub(r"</?\w+>", "", text)

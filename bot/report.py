@@ -14,6 +14,7 @@ from bot.charts import activity_chart, burndown_chart
 from bot.db import Storage
 from bot.github_client import GitHubClient, GitHubError, collect_activity
 from bot.llm import LLM, LLMError
+from bot.metrics import format_hours, pr_stats, silent_authors
 from bot.models import Commit, RepoActivity
 
 #файлы которые LLM читать бессмысленно: сгенерированные, картинки, данные
@@ -37,11 +38,23 @@ REPORT_SYSTEM = """Ты аналитик учебного проекта и пи
 Разделы:
 📊 Итог недели — 1–2 предложения
 ✅ Сделано — по смыслу изменений из commit_summaries, а не по заголовкам коммитов
-🔄 В работе — открытые PR и начатое, но не законченное
+🔄 В работе — открытые PR, начатое но не законченное
+🌿 Ветки — работа в branches_unmerged, которая ещё не попала в основную ветку
+🔀 Pull requests — сколько смержено и сколько в среднем ждали мержа (pull_requests)
 🔮 Прогноз — сколько issues открыто и когда их закроем, даты из forecast
 👥 Вклад участников
-⚠️ Риски — мало активности, растёт число открытых issues, кто-то не участвовал
+⚠️ Риски — зависшие PR (stuck), пропавшие участники (inactive_members), мало активности, растёт число открытых issues
 🎯 Фокус на следующую неделю — 2–3 конкретных пункта
+Если раздела нет в данных — пропусти его."""
+
+SUMMARY_SYSTEM = """Ты аналитик и пишешь сводный еженедельный отчёт по нескольким репозиториям команды в Telegram.
+Пиши по-русски, коротко. Используй ТОЛЬКО переданные данные, цифры не пересчитывай.
+Формат: обычный текст без Markdown, заголовки с эмодзи, пункты через «•».
+Разделы:
+📊 Общий итог — 1–2 предложения про все проекты вместе
+📁 По репозиториям — по 1–2 строки на каждый: что сделано и в каком он состоянии
+⚠️ Риски — где мало активности, зависшие PR, пропавшие участники
+🎯 Фокус на следующую неделю — 2–3 пункта
 Если раздела нет в данных — пропусти его."""
 
 CHANGELOG_SYSTEM = """Составь CHANGELOG в формате Markdown по списку коммитов.
@@ -107,6 +120,7 @@ def build_context(act: RepoActivity, fr: ForecastResult | None, notes: list[dict
         "commit_titles": [f"{c.author}: {c.title}" for c in act.commits[:40]],
         "commit_summaries": summaries,
         "notes": [f"{n['author']}: {n['text']}" for n in notes],
+        **activity_extras(act),
     }
     if fr and fr.forecast and fr.forecast.remaining > 0:
         f = fr.forecast
@@ -118,7 +132,46 @@ def build_context(act: RepoActivity, fr: ForecastResult | None, notes: list[dict
     return ctx
 
 
-def fallback_report(ctx: dict) -> str:
+def activity_extras(act: RepoActivity) -> dict:
+    #ветки, PR и пульс участников — общее для обычного и сводного отчёта
+    prs = pr_stats(act)
+    extras = {
+        "pull_requests": {
+            "merged": prs.merged,
+            "median_time_to_merge": format_hours(prs.median_merge_hours) if prs.median_merge_hours else None,
+            "stuck": [f"{t} — висит {d} дн." for t, d in prs.stuck],
+        },
+        "inactive_members": [f"{s.author} — {s.commits_before} коммитов за 4 недели, но уже {s.days_silent} дн. ничего"
+                             for s in silent_authors(act.recent_commits, act.until)],
+    }
+    if act.unmerged:
+        extras["branches_unmerged"] = act.unmerged_by_branch  #ветка → сколько коммитов
+        extras["branch_commit_titles"] = [f"[{c.branch}] {c.author}: {c.title}" for c in act.unmerged[:20]]
+    return extras
+
+
+def fallback_extras(ctx: dict) -> list[str]:
+    #те же ветки/PR/пульс, но текстом для шаблона
+    lines = []
+    if ctx.get("branches_unmerged"):
+        lines += ["", "🌿 Ещё не в основной ветке"] + [f"• {b} — коммитов: {n}"
+                                                        for b, n in ctx["branches_unmerged"].items()]
+    pr = ctx["pull_requests"]
+    if pr["merged"] or pr["stuck"]:
+        lines += ["", "🔀 Pull requests", f"• Смержено: {pr['merged']}"]
+        if pr["median_time_to_merge"]:
+            lines.append(f"• Ждали мержа (медиана): {pr['median_time_to_merge']}")
+    risks = [f"Завис PR: {t}" for t in pr["stuck"]] + [f"Пропал: {m}" for m in ctx["inactive_members"]]
+    if risks:
+        lines += ["", "⚠️ Риски"] + [f"• {r}" for r in risks]
+    return lines
+
+
+TEMPLATE_NOTE = "ℹ️ LLM не подключена — отчёт собран по шаблону."
+SLOW_NOTE = "ℹ️ LLM отвечала слишком долго — отчёт собран по шаблону."
+
+
+def fallback_report(ctx: dict, note: str = TEMPLATE_NOTE) -> str:
     #отчёт по шаблону без LLM, чтобы бот был полезен даже когда LLM недоступна
     m = ctx["metrics"]
     lines = [f"📊 Отчёт: {ctx['repo']}", f"🗓 {ctx['period']}", "",
@@ -133,9 +186,10 @@ def fallback_report(ctx: dict) -> str:
                       f"(с вероятностью 80% — к {f['date_80_percent']})"]
     if m["commits_by_author"]:
         lines += ["", "👥 Вклад"] + [f"• {a}: {n}" for a, n in m["commits_by_author"].items()]
+    lines += fallback_extras(ctx)
     if ctx["notes"]:
         lines += ["", "📝 Заметки"] + [f"• {n}" for n in ctx["notes"]]
-    lines += ["", "ℹ️ LLM не подключена — отчёт собран по шаблону."]
+    lines += ["", note]
     return "\n".join(lines)
 
 
@@ -147,31 +201,88 @@ class Report:
 
 
 async def build_full_report(gh: GitHubClient, llm: LLM, storage: Storage, repo: str,
-                            days: int, chat_id: int) -> Report:
+                            days: int, chat_id: int, progress: dict | None = None) -> Report:
     #весь отчёт целиком: данные, прогноз, заметки, LLM, графики
+    #progress заполняется, когда данные из гита уже есть, а LLM ещё думает
+    #(по нему кнопка «шаблонный отчёт» собирает отчёт без LLM)
     act = await collect_activity(gh, repo, days)
     try:
         fr = await build_forecast(gh, repo)
     except GitHubError:
         fr = None  #без прогноза отчёт всё равно полезен
     notes = storage.get_notes(chat_id, since=act.since)
-    summaries = await summarize_commits(gh, llm, repo, act.commits) if llm.enabled else []
-    ctx = build_context(act, fr, notes, summaries)
-
-    text, used_llm = None, False
-    if llm.enabled:
-        try:
-            data = json.dumps(ctx, ensure_ascii=False, indent=1, default=str)
-            text, used_llm = await llm.complete(REPORT_SYSTEM, data, max_tokens=1500), True
-        except LLMError:
-            pass  #исп шаблон ниже
-    if not text:
-        text = fallback_report(ctx)
 
     charts = [("activity.png", activity_chart(act.commits, act.since, act.until, repo))]
     if fr and fr.forecast and fr.forecast.remaining > 0:
         charts.append(("burndown.png", burndown_chart(fr.history, fr.forecast, repo)))
-    return Report(text, charts, used_llm)
+    if progress is not None:
+        progress["text"] = fallback_report(build_context(act, fr, notes, []), SLOW_NOTE)
+        progress["charts"] = charts
+
+    summaries = await summarize_commits(gh, llm, repo, act.commits) if llm.enabled else []
+    ctx = build_context(act, fr, notes, summaries)
+    text, used_llm = await ask_llm(llm, REPORT_SYSTEM, ctx)
+    return Report(text or fallback_report(ctx), charts, used_llm)
+
+
+async def ask_llm(llm: LLM, system: str, ctx: dict) -> tuple[str | None, bool]:
+    #None если LLM нет или она упала (тогда исп шаблон)
+    if not llm.enabled:
+        return None, False
+    try:
+        data = json.dumps(ctx, ensure_ascii=False, indent=1, default=str)
+        return await llm.complete(system, data, max_tokens=1500), True
+    except LLMError:
+        return None, False
+
+
+async def build_summary_report(gh: GitHubClient, llm: LLM, storage: Storage, repos: list[str],
+                               days: int, chat_id: int, progress: dict | None = None) -> Report:
+    #сводный отчёт сразу по всем репозиториям чата (/report all)
+    #прогноз и пересказ diff тут не делаем, иначе на много репо выйдет очень долго
+    acts = await asyncio.gather(*(collect_activity(gh, r, days) for r in repos), return_exceptions=True)
+    ok = [a for a in acts if isinstance(a, RepoActivity)]
+    failed = [f"{r}: {a}" for r, a in zip(repos, acts) if not isinstance(a, RepoActivity)]
+    if not ok:
+        raise GitHubError("Не удалось собрать данные ни по одному репозиторию\n" + "\n".join(failed))
+
+    since, until = ok[0].since, ok[0].until
+    ctx = {
+        "period": f"{since:%d.%m.%Y} – {until:%d.%m.%Y}",
+        "repos": [{"repo": a.repo, **build_context(a, None, [], [])["metrics"], **activity_extras(a)} for a in ok],
+        "failed_repos": failed,
+        "notes": [f"{n['author']}: {n['text']}" for n in storage.get_notes(chat_id, since=since)],
+    }
+    all_commits = [c for a in ok for c in a.commits]
+    #сопоставляем по самому объекту, а не по sha (у форков sha одинаковые)
+    repo_of = {id(c): a.repo for a in ok for c in a.commits}
+    charts = [("activity_all.png", activity_chart(all_commits, since, until, "все репозитории",
+                                                  key=lambda c: repo_of[id(c)].split("/")[-1]))]
+    if progress is not None:
+        progress["text"] = fallback_summary(ctx, SLOW_NOTE)
+        progress["charts"] = charts
+
+    text, used_llm = await ask_llm(llm, SUMMARY_SYSTEM, ctx)
+    return Report(text or fallback_summary(ctx), charts, used_llm)
+
+
+def fallback_summary(ctx: dict, note: str = TEMPLATE_NOTE) -> str:
+    lines = [f"📊 Сводный отчёт по {len(ctx['repos'])} репозиториям", f"🗓 {ctx['period']}"]
+    for r in ctx["repos"]:
+        branches = sum(r.get("branches_unmerged", {}).values())
+        lines += ["", f"📁 {r['repo']}",
+                  f"• Коммитов: {r['commits']}, активных дней: {r['active_days']}",
+                  f"• Issues закрыто: {len(r['issues_closed'])}, PR смержено: {r['pull_requests']['merged']}"]
+        if branches:
+            lines.append(f"• Ещё не смержено из других веток коммитов: {branches}")
+        lines += [f"• ⚠️ Завис PR: {t}" for t in r["pull_requests"]["stuck"]]
+        lines += [f"• ⚠️ Пропал: {m}" for m in r["inactive_members"]]
+    if ctx["failed_repos"]:
+        lines += ["", "❌ Не удалось собрать"] + [f"• {f}" for f in ctx["failed_repos"]]
+    if ctx["notes"]:
+        lines += ["", "📝 Заметки"] + [f"• {n}" for n in ctx["notes"]]
+    lines += ["", note]
+    return "\n".join(lines)
 
 
 async def make_changelog(llm: LLM, commits: list[Commit], title: str) -> str:

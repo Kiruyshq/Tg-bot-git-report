@@ -27,17 +27,20 @@ async def main() -> None:
     bot = Bot(config.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     scheduler = ReportScheduler(bot, storage, github, llm, config.timezone)
     dp = Dispatcher()
-    dp.include_router(handlers.setup(storage, github, llm, scheduler))
+    dp.include_router(handlers.setup(storage, github, llm, scheduler, config.slow_after))
     scheduler.start()
 
     await bot.set_my_commands([
         BotCommand(command="report", description="Отчёт за неделю"),
+        BotCommand(command="report_all", description="Сводный отчёт по всем репо"),
         BotCommand(command="forecast", description="Прогноз по issues и burndown"),
         BotCommand(command="changelog", description="CHANGELOG за период"),
         BotCommand(command="note", description="Записать заметку"),
+        BotCommand(command="notes", description="Последние заметки"),
         BotCommand(command="add_repo", description="Добавить репозиторий"),
         BotCommand(command="repos", description="Мои репозитории"),
         BotCommand(command="subscribe", description="Автоотчёт раз в неделю"),
+        BotCommand(command="unsubscribe", description="Отключить автоотчёт"),
         BotCommand(command="help", description="Справка"),
     ])
 

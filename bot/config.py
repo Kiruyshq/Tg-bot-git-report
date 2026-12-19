@@ -16,6 +16,7 @@ class Config:
     llm_base_url: str | None
     llm_model: str
     timezone: str
+    slow_after: int  #через сколько секунд сказать, что отчёт собирается долго
 
 
 def load_config() -> Config:
@@ -30,4 +31,5 @@ def load_config() -> Config:
         llm_base_url=os.getenv("LLM_BASE_URL") or None,
         llm_model=os.getenv("LLM_MODEL") or "gpt-4o-mini",
         timezone=os.getenv("TZ_NAME") or "Europe/Moscow",
+        slow_after=int(os.getenv("SLOW_REPORT_SECONDS") or 60),
     )

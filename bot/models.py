@@ -1,5 +1,5 @@
 #модели данных
-#GitHub даёт огромный JSON, а мы оставляем только нужные поля
+#гит даёт огромный JSON, а мы оставляем только нужные поля
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -28,6 +28,7 @@ class Commit:
     additions: int = 0
     deletions: int = 0
     files: list[FileChange] = field(default_factory=list)
+    branch: str | None = None  #в какой ветке нашли (None = основная)
 
     @property
     def title(self) -> str:
@@ -72,6 +73,9 @@ class RepoActivity:
     commits: list[Commit]
     issues: list[Issue]
     pulls: list[PullRequest]
+    default_branch: str = "main"
+    unmerged: list[Commit] = field(default_factory=list)       #коммиты из других веток, которых нет в основной
+    recent_commits: list[Commit] = field(default_factory=list)  #коммиты за 4 недели (для пульса участников)
 
     @property
     def authors(self) -> dict[str, int]:
@@ -99,3 +103,11 @@ class RepoActivity:
     @property
     def prs_merged(self) -> list[PullRequest]:
         return [p for p in self.pulls if self._in_period(p.merged_at)]
+
+    @property
+    def unmerged_by_branch(self) -> dict[str, int]:
+        #сколько несмерженных коммитов в каждой ветке
+        counts: dict[str, int] = {}
+        for c in self.unmerged:
+            counts[c.branch] = counts.get(c.branch, 0) + 1
+        return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
